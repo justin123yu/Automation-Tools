@@ -1,474 +1,27 @@
 """
-macOS Native Input Recorder
-Records and replays mouse/keyboard inputs using native macOS Quartz APIs.
+Cross-Platform Macro Recorder
+Records and replays mouse/keyboard inputs with platform-specific implementations.
 """
 
 import sys
 import json
-import time
 import signal
-import queue
 from typing import List, Dict, Optional
 from datetime import datetime
 
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QComboBox, QTableWidget, QTableWidgetItem, QPushButton, QLabel,
-    QStatusBar, QMessageBox, QHeaderView, QAbstractItemView, QSpinBox
+    QStatusBar, QMessageBox, QHeaderView, QAbstractItemView, QSpinBox, QFileDialog
 )
 from PySide6.QtCore import QThread, Signal, Qt, QTimer
 
-# Native macOS APIs
-from AppKit import NSWorkspace, NSRunningApplication
-from Quartz import (
-    CGEventTapCreate, kCGHIDEventTap, kCGEventTapOptionDefault,
-    CGEventMaskBit, kCGEventLeftMouseDown, kCGEventLeftMouseUp,
-    kCGEventRightMouseDown, kCGEventRightMouseUp, kCGEventKeyDown,
-    kCGEventMouseMoved, kCGEventScrollWheel,
-    CGEventCreateMouseEvent, CGEventCreateKeyboardEvent,
-    CGEventPost, kCGSessionEventTap, kCGHeadInsertEventTap,
-    CGEventGetLocation, CGEventGetIntegerValueField, kCGEventSourceStateID,
-    CGEventSetIntegerValueField, kCGEventSourceUserData,
-    kCGScrollWheelEventDeltaAxis1, kCGScrollWheelEventDeltaAxis2,
-    kCGKeyboardEventKeycode, kCGTailAppendEventTap
-)
-from ApplicationServices import AXIsProcessTrusted
-from CoreFoundation import (
-    CFRunLoopGetCurrent, CFRunLoopAddSource, CFRunLoopRunInMode,
-    CFRunLoopRemoveSource, kCFRunLoopDefaultMode
-)
-from Quartz import (
-    CFMachPortCreateRunLoopSource, CGEventTapEnable
-)
-
-# Event type masks
-MOUSE_EVENTS = (
-    CGEventMaskBit(kCGEventLeftMouseDown) |
-    CGEventMaskBit(kCGEventLeftMouseUp) |
-    CGEventMaskBit(kCGEventRightMouseDown) |
-    CGEventMaskBit(kCGEventRightMouseUp) |
-    CGEventMaskBit(kCGEventMouseMoved) |
-    CGEventMaskBit(kCGEventScrollWheel)
-)
-
-KEYBOARD_EVENTS = CGEventMaskBit(kCGEventKeyDown)
-
-
-def check_accessibility_permissions() -> bool:
-    """Check if Accessibility permissions are granted."""
-    return AXIsProcessTrusted()
-
-
-def request_accessibility_permissions():
-    """Request Accessibility permissions."""
-    # On macOS, we need to guide the user to System Preferences
-    import subprocess
-    import os
-    
-    # Open System Preferences to Accessibility
-    script = '''
-    tell application "System Preferences"
-        activate
-        set current pane to pane "com.apple.preference.security"
-        reveal anchor "Privacy_Accessibility" of pane "com.apple.preference.security"
-    end tell
-    '''
-    subprocess.run(['osascript', '-e', script])
-
-
-class RecordingThread(QThread):
-    """Thread for recording mouse and keyboard inputs using Quartz CGEventTap."""
-    action_recorded = Signal(dict)
-    recording_finished = Signal()
-    
-    def __init__(self, target_app: Optional[str] = None):
-        super().__init__()
-        self.target_app = target_app
-        self.is_recording = False
-        self.start_time = None
-        self.event_tap = None
-        self.run_loop_source = None
-        self.action_queue = queue.Queue()  # Thread-safe queue for actions
-        
-    def run(self):
-        """Start recording inputs using CGEventTap."""
-        if not check_accessibility_permissions():
-            self.recording_finished.emit()
-            return
-        
-        self.is_recording = True
-        self.start_time = time.time()
-        
-        # Create event tap
-        event_mask = MOUSE_EVENTS | KEYBOARD_EVENTS
-        
-        def event_callback(proxy, event_type, event, refcon):
-            """Callback for CGEventTap - uses queue instead of direct signal emission."""
-            try:
-                if not self.is_recording:
-                    return event
-                
-                elapsed_time = time.time() - self.start_time
-                
-                # Handle mouse click events
-                if event_type == kCGEventLeftMouseDown:
-                    location = CGEventGetLocation(event)
-                    x, y = int(location.x), int(location.y)
-                    action = {
-                        "time": elapsed_time,
-                        "type": "mouse_click",
-                        "x": x,
-                        "y": y,
-                        "button": "left"
-                    }
-                    # Put in queue instead of emitting signal directly (thread-safe)
-                    try:
-                        self.action_queue.put_nowait(action)
-                    except queue.Full:
-                        pass  # Queue full, skip this action
-                
-                elif event_type == kCGEventRightMouseDown:
-                    location = CGEventGetLocation(event)
-                    x, y = int(location.x), int(location.y)
-                    action = {
-                        "time": elapsed_time,
-                        "type": "mouse_click",
-                        "x": x,
-                        "y": y,
-                        "button": "right"
-                    }
-                    try:
-                        self.action_queue.put_nowait(action)
-                    except queue.Full:
-                        pass
-                
-                elif event_type == kCGEventScrollWheel:
-                    location = CGEventGetLocation(event)
-                    x, y = int(location.x), int(location.y)
-                    # Get scroll delta
-                    scroll_y = CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1)
-                    scroll_x = CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2)
-                    action = {
-                        "time": elapsed_time,
-                        "type": "mouse_scroll",
-                        "x": x,
-                        "y": y,
-                        "dx": int(scroll_x) if scroll_x else 0,
-                        "dy": int(scroll_y) if scroll_y else 0
-                    }
-                    try:
-                        self.action_queue.put_nowait(action)
-                    except queue.Full:
-                        pass
-                
-                # Handle keyboard events
-                elif event_type == kCGEventKeyDown:
-                    key_code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode)
-                    action = {
-                        "time": elapsed_time,
-                        "type": "key_press",
-                        "key_code": int(key_code)
-                    }
-                    try:
-                        self.action_queue.put_nowait(action)
-                    except queue.Full:
-                        pass
-                
-                # Ignore mouse movements and mouse up events
-                # (We only record mouse down events for clicks)
-                
-            except Exception:
-                # Silently ignore errors in callback to prevent crashes
-                pass
-            
-            return event
-        
-        # Create the event tap
-        # CGEventTapCreate(tap, place, options, eventsOfInterest, callback, userInfo)
-        # Only listen to clicks, scrolls, and key presses (not mouse movements)
-        event_mask = (
-            CGEventMaskBit(kCGEventLeftMouseDown) |
-            CGEventMaskBit(kCGEventRightMouseDown) |
-            CGEventMaskBit(kCGEventScrollWheel) |
-            CGEventMaskBit(kCGEventKeyDown)
-        )
-        
-        # Try kCGHeadInsertEventTap to capture events earlier in the chain
-        self.event_tap = CGEventTapCreate(
-            kCGHIDEventTap,  # tap
-            kCGHeadInsertEventTap,  # place - changed to head insert to capture all events
-            kCGEventTapOptionDefault,  # options
-            event_mask,  # eventsOfInterest
-            event_callback,  # callback
-            None  # userInfo
-        )
-        
-        if not self.event_tap:
-            # Failed to create event tap - likely missing accessibility permissions
-            self.recording_finished.emit()
-            return
-        
-        # Create run loop source from event tap
-        run_loop_source = CFMachPortCreateRunLoopSource(None, self.event_tap, 0)
-        if not run_loop_source:
-            # Failed to create run loop source
-            self.recording_finished.emit()
-            return
-        
-        run_loop = CFRunLoopGetCurrent()
-        CFRunLoopAddSource(run_loop, run_loop_source, kCFRunLoopDefaultMode)
-        
-        # Enable the event tap
-        CGEventTapEnable(self.event_tap, True)
-        
-        # Keep the run loop running with shorter intervals for responsiveness
-        # Also poll the action queue and emit signals from the main thread
-        while self.is_recording:
-            # Process actions from queue (thread-safe)
-            try:
-                while True:
-                    action = self.action_queue.get_nowait()
-                    self.action_recorded.emit(action)  # Safe to emit from QThread
-            except queue.Empty:
-                pass
-            
-            # Run for a short time, then check if we should stop
-            result = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, False)
-            if result == 2:  # kCFRunLoopRunFinished
-                break
-            # Small sleep to prevent CPU spinning
-            time.sleep(0.01)
-        
-        # Process any remaining actions in queue
-        try:
-            while True:
-                action = self.action_queue.get_nowait()
-                self.action_recorded.emit(action)
-        except queue.Empty:
-            pass
-        
-        # Clean up
-        CGEventTapEnable(self.event_tap, False)
-        CFRunLoopRemoveSource(run_loop, run_loop_source, kCFRunLoopDefaultMode)
-        
-        self.recording_finished.emit()
-    
-    def stop(self):
-        """Stop recording."""
-        self.is_recording = False
-        if self.event_tap:
-            # Disable the event tap immediately
-            try:
-                CGEventTapEnable(self.event_tap, False)
-            except Exception:
-                pass
-
-
-class ReplayThread(QThread):
-    """Thread for replaying recorded inputs using Quartz CGEvent."""
-    replay_status = Signal(str)
-    replay_finished = Signal()
-    replay_paused = Signal(str)
-    action_executing = Signal(int)  # Emits the current action index
-    
-    def __init__(self, actions: List[Dict], target_app: Optional[str] = None, repeat_count: int = 1):
-        super().__init__()
-        self.actions = actions
-        self.target_app = target_app
-        self.repeat_count = repeat_count
-        self.is_replaying = False
-        self.is_paused = False
-        
-    def run(self):
-        """Start replaying inputs."""
-        self.is_replaying = True
-        self.is_paused = False
-        
-        if not self.actions:
-            self.replay_status.emit("No actions to replay")
-            self.replay_finished.emit()
-            return
-        
-        # Repeat the macro the specified number of times
-        for repeat in range(self.repeat_count):
-            if not self.is_replaying:
-                break
-            
-            if self.repeat_count > 1:
-                self.replay_status.emit(f"Starting iteration {repeat + 1}/{self.repeat_count}")
-            
-            previous_time = 0.0
-            
-            for i, action in enumerate(self.actions):
-                if not self.is_replaying:
-                    break
-                
-                # Wait for the delay (check for pause during delay)
-                delay = action.get("time", 0.0) - previous_time
-                if delay > 0:
-                    # Break delay into smaller chunks to check for pause/stop
-                    elapsed = 0.0
-                    while elapsed < delay and self.is_replaying:
-                        chunk = min(0.1, delay - elapsed)
-                        time.sleep(chunk)
-                        elapsed += chunk
-                        # Check if paused
-                        while self.is_paused and self.is_replaying:
-                            time.sleep(0.1)
-                
-                # Check if paused before executing action
-                while self.is_paused and self.is_replaying:
-                    time.sleep(0.1)
-                
-                # Check if target app is running before each action
-                if not self.check_app_focus():
-                    self.is_paused = True
-                    self.replay_paused.emit(f"Safety Pause: Target app '{self.target_app}' is not running")
-                    # Wait until app is running again
-                    while self.is_paused and self.is_replaying:
-                        time.sleep(0.1)
-                        if self.check_app_focus():
-                            self.is_paused = False
-                            self.replay_status.emit("Resumed replay")
-                
-                if not self.is_replaying:
-                    break
-                
-                # Emit signal to highlight this action in the table
-                self.action_executing.emit(i)
-                
-                # Execute the action
-                try:
-                    self.execute_action(action)
-                    if self.repeat_count > 1:
-                        self.replay_status.emit(f"[Iteration {repeat + 1}/{self.repeat_count}] Step {i+1}/{len(self.actions)}: {self.format_action(action)}")
-                    else:
-                        self.replay_status.emit(f"[Replaying] Step {i+1}/{len(self.actions)}: {self.format_action(action)}")
-                except Exception as e:
-                    self.replay_status.emit(f"Error executing action {i+1}: {str(e)}")
-                
-                previous_time = action.get("time", 0.0)
-            
-            # Small delay between iterations (except after the last one)
-            if repeat < self.repeat_count - 1 and self.is_replaying:
-                time.sleep(0.5)
-        
-        self.is_replaying = False
-        self.replay_finished.emit()
-        if self.repeat_count > 1:
-            self.replay_status.emit(f"Replay completed ({self.repeat_count} iterations)")
-        else:
-            self.replay_status.emit("Replay completed")
-    
-    def stop(self):
-        """Stop replaying."""
-        self.is_replaying = False
-        self.is_paused = False
-    
-    def pause(self):
-        """Pause replaying."""
-        self.is_paused = True
-    
-    def resume(self):
-        """Resume replaying after pause."""
-        self.is_paused = False
-    
-    def check_app_focus(self) -> bool:
-        """Check if target app is running (not necessarily focused)."""
-        if not self.target_app:
-            return True
-        try:
-            workspace = NSWorkspace.sharedWorkspace()
-            running_apps = workspace.runningApplications()
-            for app in running_apps:
-                if app.localizedName() == self.target_app:
-                    # App is running, allow replay even if not frontmost
-                    return True
-            # App is not running
-            return False
-        except Exception:
-            pass
-        return False
-    
-    def execute_action(self, action: Dict):
-        """Execute a single action using Quartz CGEvent."""
-        action_type = action.get("type")
-        
-        try:
-            if action_type == "mouse_move":
-                x, y = action.get("x", 0), action.get("y", 0)
-                event = CGEventCreateMouseEvent(None, kCGEventMouseMoved, (x, y), 0)
-                if event:
-                    CGEventPost(kCGSessionEventTap, event)
-            
-            elif action_type == "mouse_click":
-                x, y = action.get("x", 0), action.get("y", 0)
-                button = action.get("button", "left")
-                
-                # First, move the mouse to the position
-                move_event = CGEventCreateMouseEvent(None, kCGEventMouseMoved, (x, y), 0)
-                if move_event:
-                    CGEventPost(kCGSessionEventTap, move_event)
-                    time.sleep(0.01)  # Small delay to ensure mouse is positioned
-                
-                if button == "left":
-                    # Left mouse down
-                    event = CGEventCreateMouseEvent(None, kCGEventLeftMouseDown, (x, y), 0)
-                    if event:
-                        CGEventPost(kCGSessionEventTap, event)
-                    time.sleep(0.01)
-                    # Left mouse up
-                    event = CGEventCreateMouseEvent(None, kCGEventLeftMouseUp, (x, y), 0)
-                    if event:
-                        CGEventPost(kCGSessionEventTap, event)
-                elif button == "right":
-                    # Right mouse down
-                    event = CGEventCreateMouseEvent(None, kCGEventRightMouseDown, (x, y), 0)
-                    if event:
-                        CGEventPost(kCGSessionEventTap, event)
-                    time.sleep(0.01)
-                    # Right mouse up
-                    event = CGEventCreateMouseEvent(None, kCGEventRightMouseUp, (x, y), 0)
-                    if event:
-                        CGEventPost(kCGSessionEventTap, event)
-            
-            elif action_type == "mouse_scroll":
-                x, y = action.get("x", 0), action.get("y", 0)
-                dx, dy = action.get("dx", 0), action.get("dy", 0)
-                event = CGEventCreateMouseEvent(None, kCGEventScrollWheel, (x, y), 0)
-                if event:
-                    # Set scroll delta
-                    CGEventSetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1, dy)
-                    CGEventSetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2, dx)
-                    CGEventPost(kCGSessionEventTap, event)
-            
-            elif action_type == "key_press":
-                key_code = action.get("key_code", 0)
-                event = CGEventCreateKeyboardEvent(None, key_code, True)  # keyDown
-                if event:
-                    CGEventPost(kCGSessionEventTap, event)
-                time.sleep(0.01)
-                event = CGEventCreateKeyboardEvent(None, key_code, False)  # keyUp
-                if event:
-                    CGEventPost(kCGSessionEventTap, event)
-        except Exception as e:
-            # Re-raise to be handled by caller
-            raise
-    
-    def format_action(self, action: Dict) -> str:
-        """Format action for display."""
-        action_type = action.get("type", "")
-        
-        if action_type == "mouse_click":
-            return f"Click at ({action.get('x', 0)}, {action.get('y', 0)})"
-        elif action_type == "mouse_move":
-            return f"Move to ({action.get('x', 0)}, {action.get('y', 0)})"
-        elif action_type == "key_press":
-            return f"Key code: {action.get('key_code', 0)}"
-        elif action_type == "mouse_scroll":
-            return f"Scroll at ({action.get('x', 0)}, {action.get('y', 0)})"
-        else:
-            return str(action)
+# Platform-specific modules
+from platform_utils import IS_MACOS, IS_WINDOWS, get_platform
+from window_manager import get_running_applications, check_permissions, request_permissions
+from recorder_factory import create_recorder, create_replayer
+from recorder_base import BaseRecorder
+from replayer_base import BaseReplayer
 
 
 class MacroRecorderApp(QMainWindow):
@@ -477,24 +30,30 @@ class MacroRecorderApp(QMainWindow):
     def __init__(self):
         super().__init__()
         self.actions: List[Dict] = []
-        self.recording_thread: Optional[RecordingThread] = None
-        self.replay_thread: Optional[ReplayThread] = None
+        self.recording_thread: Optional[BaseRecorder] = None
+        self.replay_thread: Optional[BaseReplayer] = None
         self.is_recording = False
         self.is_replaying = False
         self.current_highlighted_row = -1
         
-        # Check accessibility permissions
-        if not check_accessibility_permissions():
+        # Check permissions
+        has_permission, message = check_permissions()
+        if not has_permission:
             msg = QMessageBox(self)
             msg.setIcon(QMessageBox.Warning)
-            msg.setWindowTitle("Accessibility Permission Required")
-            msg.setText("This application requires Accessibility permissions to record inputs.")
-            msg.setInformativeText("Click 'Open System Preferences' to grant permissions, then restart the application.")
-            msg.addButton("Open System Preferences", QMessageBox.AcceptRole)
-            msg.addButton("Cancel", QMessageBox.RejectRole)
-            if msg.exec() == 0:
-                request_accessibility_permissions()
-            return
+            msg.setWindowTitle("Permission Required")
+            msg.setText(message)
+            if IS_MACOS:
+                msg.setInformativeText("Click 'Open System Preferences' to grant permissions, then restart the application.")
+                msg.addButton("Open System Preferences", QMessageBox.AcceptRole)
+                msg.addButton("Cancel", QMessageBox.RejectRole)
+                if msg.exec() == 0:
+                    request_permissions()
+            else:
+                msg.addButton("OK", QMessageBox.AcceptRole)
+                msg.exec()
+            if not has_permission:
+                return
         
         self.init_ui()
         self.refresh_app_list()
@@ -502,11 +61,12 @@ class MacroRecorderApp(QMainWindow):
         # Timer to periodically refresh app list
         self.refresh_timer = QTimer()
         self.refresh_timer.timeout.connect(self.refresh_app_list)
-        self.refresh_timer.start(3000)  # Refresh every 3 seconds
+        self.refresh_timer.start(3000)
     
     def init_ui(self):
         """Initialize the user interface."""
-        self.setWindowTitle("macOS Native Input Recorder")
+        platform_name = get_platform().title()
+        self.setWindowTitle(f"Cross-Platform Macro Recorder ({platform_name})")
         self.setGeometry(100, 100, 1200, 800)
         
         # Central widget
@@ -598,16 +158,12 @@ class MacroRecorderApp(QMainWindow):
     def refresh_app_list(self):
         """Refresh the list of running applications."""
         try:
-            workspace = NSWorkspace.sharedWorkspace()
-            running_apps = workspace.runningApplications()
-            app_names = [app.localizedName() for app in running_apps if app.localizedName()]
-            
+            app_names = get_running_applications()
             current_selection = self.app_combo.currentText()
             self.app_combo.clear()
             self.app_combo.addItem("(Any Application)")
             self.app_combo.addItems(sorted(set(app_names)))
             
-            # Restore selection if it still exists
             index = self.app_combo.findText(current_selection)
             if index >= 0:
                 self.app_combo.setCurrentIndex(index)
@@ -619,10 +175,11 @@ class MacroRecorderApp(QMainWindow):
         if self.is_recording:
             return
         
-        if not check_accessibility_permissions():
-            QMessageBox.warning(self, "Permissions Required", 
-                              "Accessibility permissions are required. Please grant them in System Preferences.")
-            request_accessibility_permissions()
+        has_permission, message = check_permissions()
+        if not has_permission:
+            QMessageBox.warning(self, "Permissions Required", message)
+            if IS_MACOS:
+                request_permissions()
             return
         
         target_app = self.app_combo.currentText()
@@ -633,7 +190,12 @@ class MacroRecorderApp(QMainWindow):
         self.actions.clear()
         self.update_table()
         
-        self.recording_thread = RecordingThread(target_app)
+        self.recording_thread = create_recorder(target_app)
+        if not self.recording_thread:
+            QMessageBox.critical(self, "Error", f"Recording not supported on {get_platform()}")
+            self.is_recording = False
+            return
+        
         self.recording_thread.action_recorded.connect(self.add_action)
         self.recording_thread.recording_finished.connect(self.on_recording_finished)
         self.recording_thread.start()
@@ -641,6 +203,13 @@ class MacroRecorderApp(QMainWindow):
         self.record_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.status_bar.showMessage("Recording...")
+    
+    def stop_action(self):
+        """Stop current action (recording or replaying)."""
+        if self.is_recording:
+            self.stop_recording()
+        elif self.is_replaying:
+            self.stop_replay()
     
     def stop_recording(self):
         """Stop recording inputs."""
@@ -669,7 +238,6 @@ class MacroRecorderApp(QMainWindow):
     
     def update_table(self):
         """Update the action table with current actions."""
-        # Block signals to prevent recursion
         self.action_table.blockSignals(True)
         
         self.action_table.setRowCount(len(self.actions))
@@ -688,7 +256,8 @@ class MacroRecorderApp(QMainWindow):
             
             # X/Key column (editable)
             if action_type == "key_press":
-                key_item = QTableWidgetItem(str(action.get('key_code', 0)))
+                key_value = action.get('key', action.get('key_code', 0))
+                key_item = QTableWidgetItem(str(key_value))
             else:
                 key_item = QTableWidgetItem(str(action.get('x', 0)))
             key_item.setFlags(key_item.flags() | Qt.ItemIsEditable)
@@ -704,7 +273,6 @@ class MacroRecorderApp(QMainWindow):
             details_item.setFlags(details_item.flags() | Qt.ItemIsEditable)
             self.action_table.setItem(i, 3, details_item)
         
-        # Unblock signals
         self.action_table.blockSignals(False)
     
     def on_table_item_changed(self, item: QTableWidgetItem):
@@ -722,22 +290,16 @@ class MacroRecorderApp(QMainWindow):
             if col == 0:  # Time column
                 new_time = float(item.text())
                 action["time"] = new_time
-                # Sort actions by time after editing
                 self.actions.sort(key=lambda x: x.get("time", 0.0))
                 self.update_table()
-            
             elif col == 2:  # X/Key column
                 if action_type == "key_press":
-                    action["key_code"] = int(item.text())
+                    action["key"] = item.text()
                 else:
                     action["x"] = int(item.text())
-            
             elif col == 3:  # Y/Details column
                 if action_type in ["mouse_click", "mouse_move", "mouse_scroll"]:
                     action["y"] = int(item.text())
-                elif action_type == "mouse_scroll":
-                    # Could also edit dx/dy here if needed
-                    pass
         except ValueError:
             QMessageBox.warning(self, "Invalid Input", "Please enter a valid number")
             self.update_table()
@@ -758,8 +320,12 @@ class MacroRecorderApp(QMainWindow):
         repeat_count = self.repeat_spinbox.value()
         
         self.is_replaying = True
-        # Use current actions (allows editing during pause)
-        self.replay_thread = ReplayThread(self.actions, target_app, repeat_count)
+        self.replay_thread = create_replayer(self.actions, target_app, repeat_count)
+        if not self.replay_thread:
+            QMessageBox.critical(self, "Error", f"Replay not supported on {get_platform()}")
+            self.is_replaying = False
+            return
+        
         self.replay_thread.replay_status.connect(self.update_status)
         self.replay_thread.replay_paused.connect(self.on_replay_paused)
         self.replay_thread.replay_finished.connect(self.on_replay_finished)
@@ -774,18 +340,6 @@ class MacroRecorderApp(QMainWindow):
         self.action_table.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.SelectedClicked)
         self.status_bar.showMessage("Replaying...")
     
-    def on_replay_paused(self, message: str):
-        """Handle replay pause."""
-        self.status_bar.showMessage(message)
-        QMessageBox.warning(self, "Safety Pause", message)
-    
-    def stop_action(self):
-        """Stop current action (recording or replaying)."""
-        if self.is_recording:
-            self.stop_recording()
-        elif self.is_replaying:
-            self.stop_replay()
-    
     def stop_replay(self):
         """Stop replaying."""
         if not self.is_replaying:
@@ -796,7 +350,7 @@ class MacroRecorderApp(QMainWindow):
             self.replay_thread.wait()
         
         self.is_replaying = False
-        self.clear_highlights()  # Clear highlight when stopped
+        self.clear_highlights()
         self.record_btn.setEnabled(True)
         self.replay_btn.setEnabled(True)
         self.pause_btn.setEnabled(False)
@@ -815,17 +369,21 @@ class MacroRecorderApp(QMainWindow):
     def resume_replay(self):
         """Resume the replay."""
         if self.is_replaying and self.replay_thread:
-            # Update actions from table in case they were edited
             self.replay_thread.actions = self.actions
             self.replay_thread.resume()
             self.pause_btn.setEnabled(True)
             self.resume_btn.setEnabled(False)
             self.status_bar.showMessage("Replay resumed")
     
+    def on_replay_paused(self, message: str):
+        """Handle replay pause."""
+        self.status_bar.showMessage(message)
+        QMessageBox.warning(self, "Safety Pause", message)
+    
     def on_replay_finished(self):
         """Handle replay finished."""
         self.is_replaying = False
-        self.clear_highlights()  # Clear highlight when replay finishes
+        self.clear_highlights()
         self.record_btn.setEnabled(True)
         self.replay_btn.setEnabled(True)
         self.pause_btn.setEnabled(False)
@@ -846,24 +404,21 @@ class MacroRecorderApp(QMainWindow):
         # Highlight current row
         if 0 <= action_index < self.action_table.rowCount():
             self.current_highlighted_row = action_index
-            highlight_color = Qt.yellow  # Bright yellow for visibility
+            highlight_color = Qt.yellow
             
             for col in range(self.action_table.columnCount()):
                 item = self.action_table.item(action_index, col)
                 if item:
                     item.setBackground(highlight_color)
                 else:
-                    # Create item if it doesn't exist
                     item = QTableWidgetItem("")
                     item.setBackground(highlight_color)
                     self.action_table.setItem(action_index, col, item)
             
-            # Scroll to the highlighted row
             self.action_table.scrollToItem(
                 self.action_table.item(action_index, 0),
                 QAbstractItemView.EnsureVisible
             )
-            # Select the row for better visibility
             self.action_table.selectRow(action_index)
     
     def clear_highlights(self):
@@ -886,8 +441,6 @@ class MacroRecorderApp(QMainWindow):
             QMessageBox.warning(self, "Cannot Import", "Please stop recording or replaying before importing.")
             return
         
-        from PySide6.QtWidgets import QFileDialog
-        
         filename, _ = QFileDialog.getOpenFileName(
             self,
             "Import from JSON",
@@ -900,11 +453,9 @@ class MacroRecorderApp(QMainWindow):
                 with open(filename, 'r') as f:
                     imported_actions = json.load(f)
                 
-                # Validate that it's a list of action dictionaries
                 if not isinstance(imported_actions, list):
                     raise ValueError("JSON file must contain a list of actions")
                 
-                # Validate each action has required fields
                 for i, action in enumerate(imported_actions):
                     if not isinstance(action, dict):
                         raise ValueError(f"Action {i} is not a dictionary")
@@ -913,16 +464,13 @@ class MacroRecorderApp(QMainWindow):
                     if "time" not in action:
                         raise ValueError(f"Action {i} is missing 'time' field")
                 
-                # Sort actions by time to ensure correct order
                 imported_actions.sort(key=lambda x: x.get("time", 0.0))
-                
-                # Replace current actions
                 self.actions = imported_actions
                 self.update_table()
                 
                 QMessageBox.information(
-                    self, 
-                    "Import Successful", 
+                    self,
+                    "Import Successful",
                     f"Imported {len(self.actions)} actions from {filename}"
                 )
                 self.status_bar.showMessage(f"Imported {len(self.actions)} actions from {filename}")
@@ -938,8 +486,6 @@ class MacroRecorderApp(QMainWindow):
         if not self.actions:
             QMessageBox.warning(self, "No Actions", "No actions to export.")
             return
-        
-        from PySide6.QtWidgets import QFileDialog
         
         filename, _ = QFileDialog.getSaveFileName(
             self,
@@ -961,17 +507,11 @@ class MacroRecorderApp(QMainWindow):
         """Handle window close event."""
         if self.is_recording and self.recording_thread:
             self.recording_thread.stop()
-            # Wait with timeout to prevent hanging
-            if not self.recording_thread.wait(2000):  # 2 second timeout
-                self.recording_thread.terminate()
-                self.recording_thread.wait(1000)
+            self.recording_thread.wait(2000)
         
         if self.is_replaying and self.replay_thread:
             self.replay_thread.stop()
-            # Wait with timeout to prevent hanging
-            if not self.replay_thread.wait(2000):  # 2 second timeout
-                self.replay_thread.terminate()
-                self.replay_thread.wait(1000)
+            self.replay_thread.wait(2000)
         
         event.accept()
 

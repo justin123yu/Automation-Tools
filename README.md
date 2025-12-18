@@ -1,51 +1,76 @@
-# Secure Targeted Macro Recorder
+# Cross-Platform Macro Recorder
 
-A Python application using PySide6 that records and replays mouse/keyboard inputs only when a specific application is focused.
+A Python application using PySide6 that records and replays mouse/keyboard inputs with platform-specific native implementations for macOS and Windows.
 
 ## Features
 
-- **Safe Replay**: Automatically pauses replay if the active window doesn't match the selected target window
-- **Window Tracking**: Dropdown list of all currently open windows (refreshes every 2 seconds)
+- **Cross-Platform**: Works on macOS and Windows with native implementations
+- **Safe Replay**: Automatically pauses replay if the target application is not running
+- **Window Tracking**: Dropdown list of all currently open windows/applications
 - **Action Log**: Table view showing all recorded actions with time, type, and details
 - **Editable Actions**: Double-click any row to edit timestamps, coordinates, or key values
+- **Visual Feedback**: Highlights current action during replay with auto-scrolling
+- **Pause/Resume**: Pause replay to edit actions, then resume
+- **Repeat**: Replay macros multiple times (1-9999)
 - **Threading**: Recording and replaying run in separate threads to keep the GUI responsive
-- **JSON Export**: Export recorded actions to JSON files for later use
+- **JSON Import/Export**: Save and load recorded actions
+
+## Architecture
+
+The codebase is modular and organized for easy maintenance:
+
+- `platform_utils.py` - Platform detection utilities
+- `window_manager.py` - Cross-platform window/application management
+- `recorder_base.py` - Base class for recorders
+- `recorder_macos.py` - macOS recording (Quartz CGEventTap)
+- `recorder_windows.py` - Windows recording (pynput)
+- `replayer_base.py` - Base class for replayers
+- `replayer_macos.py` - macOS replay (Quartz CGEvent)
+- `replayer_windows.py` - Windows replay (pynput)
+- `recorder_factory.py` - Factory pattern for creating platform-specific instances
+- `macro_recorder.py` - Main application UI
 
 ## Installation
 
-1. Create a virtual environment (recommended):
-```bash
-python3.14 -m venv venv
-```
+### macOS
 
-2. Activate the virtual environment:
+1. Create a virtual environment:
 ```bash
+python3 -m venv venv
 source venv/bin/activate
 ```
 
-3. Install the required dependencies:
+2. Install dependencies:
+```bash
+pip install -r requirements.txt
+```
+
+3. Grant Accessibility permissions:
+   - Run the application once
+   - It will prompt you to open System Preferences
+   - Enable the application in Privacy & Security > Accessibility
+
+### Windows
+
+1. Create a virtual environment:
+```bash
+python -m venv venv
+venv\Scripts\activate
+```
+
+2. Install dependencies:
 ```bash
 pip install -r requirements.txt
 ```
 
 ## Usage
 
-1. Activate the virtual environment (if not already activated):
-```bash
-source venv/bin/activate
-```
-
-2. Run the application:
+1. Run the application:
 ```bash
 python macro_recorder.py
 ```
 
-Alternatively, you can run it directly with the venv Python:
-```bash
-./venv/bin/python macro_recorder.py
-```
-
-2. **Select Target Window**: Choose the application window from the dropdown (or select "(Any Window)" to record regardless of focus)
+2. **Select Target Application**: Choose the application from the dropdown (or select "(Any Application)" to record regardless of focus)
 
 3. **Record Actions**:
    - Click "Record" to start recording
@@ -55,14 +80,18 @@ Alternatively, you can run it directly with the venv Python:
 4. **Edit Actions** (optional):
    - Double-click any row in the table to edit:
      - Time column: Edit the timestamp
-     - Details column: Edit coordinates, keys, or button values (format: `x=100, y=200, button=left`)
+     - X/Key column: Edit coordinates or key codes
+     - Y/Details column: Edit Y coordinates
 
 5. **Replay Actions**:
+   - Set repeat count (default: 1)
    - Click "Replay" to start replaying
-   - The application will automatically pause if the active window doesn't match the target
-   - Status bar shows progress: `[Replaying] Step 5/20: Click at (120, 500)`
+   - The current action will be highlighted in yellow
+   - Use "Pause" to edit actions during replay
+   - Use "Resume" to continue
+   - Use "Stop" to stop replaying
 
-6. **Export to JSON**: Click "Export to JSON" to save your recorded actions
+6. **Import/Export**: Use "Import from JSON" or "Export to JSON" to save/load macros
 
 ## Data Format
 
@@ -86,16 +115,28 @@ Actions are stored as JSON-compatible dictionaries:
 }
 ```
 
-## Safety Features
+## Platform-Specific Notes
 
-- **Window Focus Check**: Before every action during replay, the application verifies that the target window is active
-- **Automatic Pause**: If the window doesn't match, replay immediately pauses and shows a warning
-- **Resume**: Replay automatically resumes when the correct window is focused again
+### macOS
+- Uses native Quartz CGEventTap for recording (most stable)
+- Uses Quartz CGEvent for replay (works with games)
+- Requires Accessibility permissions
+
+### Windows
+- Uses pynput library for both recording and replay
+- No special permissions required
+- Works with most applications and games
 
 ## Requirements
 
 - Python 3.7+
-- PySide6
-- pynput
-- pygetwindow
+- PySide6 (GUI framework)
+- Platform-specific:
+  - macOS: pyobjc (for Quartz/AppKit APIs)
+  - Windows: pynput, pygetwindow
 
+## Safety Features
+
+- **App Running Check**: Before every action during replay, verifies that the target app is running
+- **Automatic Pause**: If the app isn't running, replay immediately pauses
+- **Resume**: Replay automatically resumes when the app is running again

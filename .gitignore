@@ -4,6 +4,9 @@ __pycache__/
 *$py.class
 *.so
 .Python
+build/
+dist/
+*.egg-info/
 venv/
 env/
 ENV/
@@ -23,4 +26,7 @@ Thumbs.db
 # Project specific
 *.json
 !requirements.txt
+
+# Compiled Python
+*.pyc
 
